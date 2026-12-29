@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 public class PinsService implements Service {
     private static final Logger logger = LoggerFactory.getLogger(PinsService.class);
     private final Set<Long> pinningMessages = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, Integer> activeFetches = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Long> unsavedPinNotifications = new ConcurrentHashMap<>();
 
     @Override
@@ -63,7 +64,10 @@ public class PinsService implements Service {
                     // Update its pin count
                     updateMessagePinCount(event, server);
                 } else {
-                    requestFreshMessage(event).thenAccept(pinnedMessage -> {
+                    long messageId = event.getMessageId();
+                    CompletableFuture<Message> fetch = requestFreshMessage(event);
+                    activeFetches.merge(messageId, 1, Integer::sum);
+                    fetch.thenAccept(pinnedMessage -> {
                         Optional<Reaction> pinReaction = pinnedMessage.getReactionByEmoji(event.getEmoji());
                         if (pinReaction.isEmpty()) {
                             logger.debug("Pin reaction on message {} was gone by the time the message was fetched.",
@@ -87,9 +91,11 @@ public class PinsService implements Service {
                         logger.info("Message {} reached {}/{} pin reactions in server {}.", event.getMessageId(),
                                 reaction.getCount(), threshold, server.getId());
                         pinMessageIfNeeded(pinnedMessage, reaction, pinsChannel.get());
-                    }).exceptionally(exception -> {
-                        logger.error("Could not process pin reaction for message {}.", event.getMessageId(), exception);
-                        return null;
+                    }).whenComplete((ignored, exception) -> {
+                        activeFetches.computeIfPresent(messageId, (id, count) -> count == 1 ? null : count - 1);
+                        if (exception != null) {
+                            logger.error("Could not process pin reaction for message {}.", messageId, exception);
+                        }
                     });
                 }
             }
@@ -112,11 +118,9 @@ public class PinsService implements Service {
         });
 
         Bot.api.addMessageDeleteListener(event -> {
-            // TODO: Reflect deleted messages in pins
-
-            if (Luma.database.isPinnedMessageNotified(event.getMessageId())) {
-                // TODO: Delete the pin record
-            }
+            // Invalidate delayed fetches before discarding the duplicate-post guard.
+            activeFetches.remove(event.getMessageId());
+            unsavedPinNotifications.remove(event.getMessageId());
         });
 
         Bot.api.addMessageEditListener(event -> {
@@ -147,17 +151,24 @@ public class PinsService implements Service {
             }
             Long notificationId = unsavedPinNotifications.get(messageId);
             if (notificationId == null) {
+                if (!activeFetches.containsKey(messageId)) {
+                    return;
+                }
                 notificationId = sendPinNotification(message, reaction, pinsChannel).getId();
                 logger.info("Posted pin {} for message {} in channel {}.", notificationId, messageId, pinsChannel.getId());
                 // If recording the successful send fails, retry the record without sending again.
                 unsavedPinNotifications.put(messageId, notificationId);
+                if (!activeFetches.containsKey(messageId)) {
+                    unsavedPinNotifications.remove(messageId, notificationId);
+                    return;
+                }
             } else {
                 logger.info("Retrying save of pin {} for message {} without posting again.", notificationId, messageId);
             }
             try {
                 Luma.database.createPinNotification(messageId, notificationId);
             } catch (RuntimeException exception) {
-                logger.warn("Pin {} for message {} was posted but could not be saved; will retry on the next reaction.",
+                logger.warn("Pin {} for message {} was posted but could not be saved; will retry on the next pin.",
                         notificationId, messageId);
                 throw exception;
             }
@@ -166,6 +177,34 @@ public class PinsService implements Service {
         } finally {
             pinningMessages.remove(messageId);
         }
+        retryUnsavedPinNotifications();
+    }
+
+    int pendingPinCount() {
+        return unsavedPinNotifications.size();
+    }
+
+    private void retryUnsavedPinNotifications() {
+        unsavedPinNotifications.forEach((messageId, notificationId) -> {
+            // A concurrent reaction may already be retrying this record.
+            if (!pinningMessages.add(messageId)) {
+                return;
+            }
+            try {
+                if (!notificationId.equals(unsavedPinNotifications.get(messageId))) {
+                    return;
+                }
+                // A failed write may have committed before the connection was lost.
+                if (!Luma.database.isPinnedMessageNotified(messageId)) {
+                    Luma.database.createPinNotification(messageId, notificationId);
+                }
+                unsavedPinNotifications.remove(messageId, notificationId);
+            } catch (RuntimeException exception) {
+                logger.warn("Could not save pending pin {} for message {}.", notificationId, messageId, exception);
+            } finally {
+                pinningMessages.remove(messageId);
+            }
+        });
     }
 
     Message sendPinNotification(Message pinnedMessage, Reaction reaction, ServerTextChannel pinsChannel) {

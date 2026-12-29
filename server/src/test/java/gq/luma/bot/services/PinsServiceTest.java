@@ -8,8 +8,10 @@ import org.javacord.api.entity.message.Message;
 import org.javacord.api.entity.message.MessageAttachment;
 import org.javacord.api.entity.message.Reaction;
 import org.javacord.api.entity.server.Server;
+import org.javacord.api.event.message.MessageDeleteEvent;
 import org.javacord.api.event.message.reaction.ReactionAddEvent;
 import org.javacord.api.event.message.reaction.SingleReactionEvent;
+import org.javacord.api.listener.message.MessageDeleteListener;
 import org.javacord.api.listener.message.reaction.ReactionAddListener;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,6 +49,7 @@ class PinsServiceTest {
     private final TestPinsService service = new TestPinsService();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private ReactionAddListener listener;
+    private MessageDeleteListener deleteListener;
     private DiscordApi previousApi;
     private Database previousDatabase;
 
@@ -59,11 +62,14 @@ class PinsServiceTest {
                 new Class<?>[]{DiscordApi.class}, (proxy, method, args) -> {
                     if (method.getName().equals("addReactionAddListener")) {
                         listener = (ReactionAddListener) args[0];
+                    } else if (method.getName().equals("addMessageDeleteListener")) {
+                        deleteListener = (MessageDeleteListener) args[0];
                     }
                     return null;
                 });
         service.startService();
         assertNotNull(listener);
+        assertNotNull(deleteListener);
     }
 
     @AfterEach
@@ -170,6 +176,59 @@ class PinsServiceTest {
         assertEquals(1, service.sent.size());
         assertEquals(2, database.saveAttempts.get());
         assertEquals(1010L, database.notifications.get(10L));
+    }
+
+    @Test
+    void successfulPinDrainsFailedSavesWithoutReposting() {
+        database.failWrites = true;
+        for (long id = 1; id <= 50; id++) {
+            react(id).complete(message(id, 3, false));
+        }
+        assertEquals(50, service.pendingPinCount());
+        assertTrue(database.notifications.isEmpty());
+
+        database.failWrites = false;
+        react(51L).complete(message(51L, 3, false));
+
+        assertEquals(0, service.pendingPinCount());
+        assertEquals(51, service.sent.size());
+        for (long id = 1; id <= 51; id++) {
+            assertEquals(id + 1000L, database.notifications.get(id));
+        }
+    }
+
+    @Test
+    void failedBacklogRetryIsKeptWithoutReposting() {
+        database.failingMessageId = 10L;
+        react(10L).complete(message(10L, 3, false));
+        react(20L).complete(message(20L, 3, false));
+        assertEquals(3, database.saveAttempts.get());
+        assertEquals(1, service.pendingPinCount());
+        assertEquals(Map.of(20L, 1020L), database.notifications);
+
+        database.failingMessageId = 0L;
+        react(30L).complete(message(30L, 3, false));
+        assertEquals(0, service.pendingPinCount());
+        assertEquals(1010L, database.notifications.get(10L));
+        assertEquals(3, service.sent.size());
+    }
+
+    @Test
+    void deletingMessageClearsItsPendingSave() {
+        database.failWrites = true;
+        CompletableFuture<Message> delayed = react(10L);
+        react(10L).complete(message(10L, 3, false));
+        assertEquals(1, service.pendingPinCount());
+
+        deleteListener.onMessageDelete(stub(MessageDeleteEvent.class, Map.of("getMessageId", 10L)));
+        assertEquals(0, service.pendingPinCount());
+
+        database.failWrites = false;
+        delayed.complete(message(10L, 4, false));
+        assertEquals(1, service.sent.size());
+        react(20L).complete(message(20L, 3, false));
+        assertEquals(Map.of(20L, 1020L), database.notifications);
+        assertEquals(2, service.sent.size());
     }
 
     @Test
@@ -284,6 +343,7 @@ class PinsServiceTest {
         final AtomicInteger saveAttempts = new AtomicInteger();
         boolean failReads;
         boolean failWrites;
+        long failingMessageId;
         Runnable beforeSave = () -> {};
 
         @Override
@@ -308,7 +368,7 @@ class PinsServiceTest {
         public void createPinNotification(long messageId, long notificationId) {
             saveAttempts.incrementAndGet();
             beforeSave.run();
-            if (failWrites) throw new IllegalStateException("Simulated database save failure");
+            if (failWrites || messageId == failingMessageId) throw new IllegalStateException("Simulated database save failure");
             assertNull(notifications.putIfAbsent(messageId, notificationId), "Duplicate pin record");
         }
     }
