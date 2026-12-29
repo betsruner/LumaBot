@@ -12,10 +12,12 @@ import org.apache.commons.io.FilenameUtils;
 import org.javacord.api.DiscordApi;
 import org.javacord.api.DiscordApiBuilder;
 import org.javacord.api.entity.channel.TextChannel;
+import org.javacord.api.entity.intent.Intent;
 import org.javacord.api.entity.message.Message;
 import org.javacord.api.entity.message.embed.EmbedBuilder;
 import org.javacord.api.entity.permission.Role;
 import org.javacord.api.entity.server.Server;
+import org.javacord.core.DiscordApiImpl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,7 +56,24 @@ public class Bot implements Service {
 
         api = new DiscordApiBuilder().setToken(KeyReference.discordToken)
                 .setWaitForServersOnStartup(true).setWaitForUsersOnStartup(true)
-                .setAllIntents().login().join();
+                // Luma never reads presences, so avoid populating Javacord's presence cache.
+                .setAllIntentsExcept(Intent.GUILD_PRESENCES).login().join();
+
+        DiscordApiImpl apiImpl = (DiscordApiImpl) api;
+        api.addServerThreadChannelChangeArchivedListener(event -> {
+            // Eviction cancels the thread's message cache tasks. It may have reopened since dispatch.
+            if (event.isArchived() && event.getChannel().getMetadata().isArchived()) {
+                apiImpl.removeChannelFromCache(event.getChannel().getId());
+            }
+        });
+
+        api.addServerLeaveListener(event -> {
+            // Javacord's global emoji cache otherwise keeps the departed server alive.
+            Server server = event.getServer();
+            if (apiImpl.getPossiblyUnreadyServerById(server.getId()).orElse(server) == server) {
+                server.getCustomEmojis().forEach(apiImpl::removeCustomEmoji);
+            }
+        });
 
         api.updateActivity("i'm hopping");
         CommandExecutor executor = new CommandExecutor(api);
