@@ -364,7 +364,9 @@ public class PinsService implements Service {
         String serverPinEmojiMention = Luma.database.getServerPinEmojiMention(server).orElseThrow(AssertionError::new);
 
         Message pinnedMessage = event.requestMessage().join();
-        Message pinNotification = Luma.database.getPinNotificationByPinnedMessage(event.getMessageId(), Luma.database.getServerPinChannel(server).orElseThrow(AssertionError::new).getId());
+        ServerTextChannel pinsChannel = Luma.database.getServerPinChannel(server).orElseThrow(AssertionError::new);
+        long notificationId = Luma.database.getPinNotificationId(event.getMessageId());
+        Message pinNotification = Bot.api.getMessageById(notificationId, pinsChannel).join();
         IncomingWebhook pinWebhook = pinNotification.getAuthor().asWebhook()
                 .orElseThrow(AssertionError::new).join()
                 .asIncomingWebhook().orElseThrow(AssertionError::new);

@@ -10,7 +10,6 @@ import org.javacord.api.entity.channel.ServerTextChannel;
 import org.javacord.api.entity.channel.TextChannel;
 import org.javacord.api.entity.emoji.CustomEmoji;
 import org.javacord.api.entity.emoji.Emoji;
-import org.javacord.api.entity.message.Message;
 import org.javacord.api.entity.message.embed.EmbedBuilder;
 import org.javacord.api.entity.permission.Role;
 import org.javacord.api.entity.server.Server;
@@ -514,18 +513,15 @@ public class Database implements Service {
         }
     }
 
-    public Message getPinNotificationByPinnedMessage(long pinnedMessageId, long notificationChannelId) {
+    public long getPinNotificationId(long pinnedMessageId) {
         try {
             synchronized (getPinNotificationByPinnedMessage) {
                 getPinNotificationByPinnedMessage.setLong(1, pinnedMessageId);
 
-                ResultSet rs = getPinNotificationByPinnedMessage.executeQuery();
-
-                if (rs.next()) {
-                    long id = rs.getLong("pin_notification");
-
-                    return Bot.api.getMessageById(id, Bot.api.getTextChannelById(notificationChannelId)
-                            .orElseThrow(AssertionError::new)).join();
+                try (ResultSet rs = getPinNotificationByPinnedMessage.executeQuery()) {
+                    if (rs.next()) {
+                        return rs.getLong("pin_notification");
+                    }
                 }
             }
 
