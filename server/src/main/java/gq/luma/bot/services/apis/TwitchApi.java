@@ -124,7 +124,8 @@ public class TwitchApi implements Service {
 
                     AtomicBoolean presentInServer = new AtomicBoolean(false);
 
-                    Luma.database.getVerifiedConnectionsById(stream.getUserId(), "twitch")
+                    Luma.database.getVerifiedUserIdsByConnection(stream.getUserId(), "twitch").stream()
+                            .map(userId -> Bot.api.getUserById(userId).join())
                             .forEach(discordUser -> {
                         discordUser.getRoleColor(Bot.api.getServerById(146404426746167296L).orElseThrow(AssertionError::new))
                                 .ifPresent(embedColor::set);

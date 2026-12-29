@@ -760,20 +760,19 @@ public class Database implements Service {
         return List.of();
     }
 
-    public List<User> getVerifiedConnectionsById(String id, String type) {
+    public List<Long> getVerifiedUserIdsByConnection(String id, String type) {
         try {
             synchronized (getVerifiedConnectionsByTypeAndId) {
                 getVerifiedConnectionsByTypeAndId.setString(1, type);
                 getVerifiedConnectionsByTypeAndId.setString(2, id);
 
-                ResultSet rs = getVerifiedConnectionsByTypeAndId.executeQuery();
-
-                ArrayList<User> ret = new ArrayList<>();
-                while (rs.next()) {
-                    ret.add(Bot.api.getUserById(rs.getString("user_id")).join());
+                List<Long> userIds = new ArrayList<>();
+                try (ResultSet rs = getVerifiedConnectionsByTypeAndId.executeQuery()) {
+                    while (rs.next()) {
+                        userIds.add(rs.getLong("user_id"));
+                    }
                 }
-
-                return ret;
+                return userIds;
             }
         } catch (SQLException e) {
             e.printStackTrace();

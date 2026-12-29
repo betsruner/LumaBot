@@ -55,10 +55,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 public class WebServer implements Service {
     private static final Logger logger = LoggerFactory.getLogger(WebServer.class);
@@ -178,55 +178,33 @@ public class WebServer implements Service {
             Role modNotifRole = Bot.api.getRoleById(MOD_NOTIFICATIONS_ROLE).orElseThrow(AssertionError::new);
 
             Bot.api.getServerById(serverId).ifPresent(server -> {
-                Bot.api.getUserById(userId).thenAccept(user -> {
-                    AtomicBoolean altNotice = new AtomicBoolean(false);
-
-                    StringBuilder altNoticeText = new StringBuilder(modNotifRole.getMentionTag())
-                            .append(" Alt notice: ").append(user.getMentionTag())
-                            .append(" (").append(user.getDiscriminatedName()).append(")\n");
-
-                    // Check if the IP address matches an existing user
-                    List<Long> prevConnections = Luma.database.getUserConnectionAttemptsByIP(ip);
-
-                    for (long id : prevConnections) {
-                        // Skip previous connections that match the current user.
-                        if (id == user.getId()) {
-                            continue;
-                        }
-
-                        altNotice.set(true);
-
-                        try {
-                            User mention = Bot.api.getUserById(id).get(5, TimeUnit.SECONDS);
-
-                            altNoticeText.append(" - Has the same IP address as user: ")
-                                    .append(mention.getMentionTag()).append(" (")
-                                    .append(mention.getDiscriminatedName()).append(")\n");
-                        } catch (InterruptedException | ExecutionException | TimeoutException e) {
-                            e.printStackTrace();
-                            altNoticeText.append(" - <@").append(id).append("> (lookup failed: ").append(e.getMessage()).append(") \n");
+                // Further user lookups need the same Javacord rate-limit worker as this completion.
+                Bot.api.getUserById(userId).thenAcceptAsync(user -> {
+                    StringBuilder matches = new StringBuilder();
+                    for (long id : Luma.database.getUserConnectionAttemptsByIP(ip)) {
+                        if (id != userId) {
+                            appendAltMatch(matches, id, "Has the same IP address as user: ");
                         }
                     }
 
                     Luma.database.getVerifiedConnectionsByUser(userId, serverId).forEach((type, ids) -> {
                         for (String id : ids) {
-                            Luma.database.getVerifiedConnectionsById(id, type).stream()
-                                    .filter(checkUser -> !checkUser.equals(user))
-                                    .forEach(checkUser -> {
-                                        altNotice.set(true);
-                                        altNoticeText.append(" - Shares a ").append(type)
-                                                .append(" account (").append(id).append(") with user: ")
-                                                .append(checkUser.getMentionTag())
-                                                .append(" (").append(checkUser.getDiscriminatedName()).append(")\n");
-                                    });
+                            for (long otherId : Luma.database.getVerifiedUserIdsByConnection(id, type)) {
+                                if (otherId != userId) {
+                                    appendAltMatch(matches, otherId, "Shares a " + type + " account (" + id + ") with user: ");
+                                }
+                            }
                         }
                     });
 
-                    if (altNotice.get()) {
-                        Bot.api.getTextChannelById(VERIFICATION_LOG_CHANNEL).ifPresent(channel -> {
-                            channel.sendMessage(altNoticeText.toString());
-                        });
+                    if (matches.length() > 0) {
+                        Bot.api.getTextChannelById(VERIFICATION_LOG_CHANNEL).ifPresent(channel ->
+                                channel.sendMessage(modNotifRole.getMentionTag() + " Alt notice: " + user.getMentionTag()
+                                        + " (" + user.getDiscriminatedName() + ")\n" + matches));
                     }
+                }, Luma.executorService).exceptionally(exception -> {
+                    logger.warn("Could not check for alternate accounts for user {}.", userId, exception);
+                    return null;
                 });
             });
 
@@ -246,6 +224,20 @@ public class WebServer implements Service {
                     }));
 
             Luma.database.updateUserRecordVerified(Long.parseLong(profile.getId()), serverId, 2);
+        }
+
+        private static void appendAltMatch(StringBuilder matches, long userId, String reason) {
+            try {
+                User user = Bot.api.getUserById(userId).get(5, TimeUnit.SECONDS);
+                matches.append(" - ").append(reason).append(user.getMentionTag())
+                        .append(" (").append(user.getDiscriminatedName()).append(")\n");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CompletionException(e);
+            } catch (ExecutionException | TimeoutException e) {
+                logger.warn("Could not look up possible alternate account {}.", userId, e);
+                matches.append(" - <@").append(userId).append("> (lookup failed: ").append(e.getMessage()).append(") \n");
+            }
         }
 
         private boolean lookupConnections(DiscordProfile discordProfile, SteamOpenIdProfile steamProfile, OidcProfile twitchProfile, long serverId) {
